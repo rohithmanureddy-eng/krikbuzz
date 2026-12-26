@@ -121,9 +121,9 @@ export default function Home() {
 
   useEffect(() => {
     loadRealMatches();
-    // Only auto-refresh on live/today tabs, matching the 5-minute backend cache TTL.
+    // Only auto-refresh on live/today tabs, matching the 15-minute backend cache TTL.
     if (category !== "live" && category !== "today") return undefined;
-    const timer = setInterval(() => loadRealMatches({ silent: true }), 300000);
+    const timer = setInterval(() => loadRealMatches({ silent: true }), 900000);
     return () => clearInterval(timer);
   }, [loadRealMatches, category]);
 
@@ -287,7 +287,7 @@ export default function Home() {
             )}
           </div>
         )}
-        {!extLoading && !extError && extConfigured && extMatches.length === 0 && (
+        {!extLoading && !extError && extConfigured && !extQuotaExceeded && extMatches.length === 0 && (
           <EmptyState
             title={category === "upcoming" ? "No upcoming fixtures available" : "No matching fixtures"}
             message={

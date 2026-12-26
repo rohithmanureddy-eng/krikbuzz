@@ -87,6 +87,8 @@ def test_rolling_sync_discovers_beyond_three_series_across_cycles(monkeypatch) -
     ]
 
     async def fake_fetch(url, params, **_kwargs):
+        if url.endswith("/currentMatches"):
+            return {"info": {"totalRows": 0, "hitsToday": 9, "hitsLimit": 100}, "data": []}
         if url.endswith("/series"):
             return {"info": {"totalRows": 4, "hitsToday": 10, "hitsLimit": 100}, "data": series_rows}
         if url.endswith("/series_info"):

@@ -63,7 +63,8 @@ class Settings(BaseSettings):
     cricket_api_provider: str = "cricapi"
     cricket_api_key: str = ""
     cricket_api_base_url: str = "https://api.cricapi.com/v1"
-    cricket_cache_ttl_seconds: int = 300
+    cricket_cache_ttl_seconds: int = 900           # 15 minutes default for currentMatches
+    cricket_live_max_pages: int = 2                # max /currentMatches pages per refresh (quota-safe)
 
     # Background Fixture Synchronization & Quota Budgeting
     cricket_sync_enabled: bool = True

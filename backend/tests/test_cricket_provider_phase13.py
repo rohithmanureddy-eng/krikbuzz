@@ -179,7 +179,7 @@ def test_category_endpoints_counts_and_date_gmt_fallback(monkeypatch) -> None:
                     "matchStarted": False,
                     "matchEnded": False,
                     "date": "",
-                    "dateTimeGMT": f"{today}T08:00:00Z",
+                    "dateTimeGMT": f"{today}T18:00:00Z",
                     "teams": ["Sydney Sixers", "Melbourne Stars"],
                 },
                 {
@@ -398,7 +398,7 @@ def test_pagination_deduplication_and_status_edge_cases(monkeypatch) -> None:
                     "status": "Match starts at Dec 25, 08:00 GMT",
                     "matchStarted": True,
                     "matchEnded": False,
-                    "date": "2026-12-25",
+                    "date": "2027-12-25",
                     "teams": ["India", "Australia"],
                 },
             ],

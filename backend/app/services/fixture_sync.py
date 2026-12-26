@@ -369,6 +369,35 @@ class FixtureSyncManager:
                 synced_series_ids: list[str] = []
                 updated_fixtures = 0
 
+                # Step 0: Refresh /currentMatches inside the single background sync loop
+                # so dashboard visitors always hit Redis instead of burning upstream quota.
+                from app.services.cricket_provider import (
+                    MATCH_LIST_MIN_TTL_SECONDS,
+                    _fetch_all_current_matches,
+                    cricket_cache,
+                )
+
+                if cricket_cache.get("cricapi:currentMatches") is None:
+                    ok, pause_reason = self._has_sync_budget()
+                    if ok:
+                        try:
+                            live_list = await _fetch_all_current_matches(base, api_key)
+                            live_ttl = max(settings.cricket_cache_ttl_seconds, MATCH_LIST_MIN_TTL_SECONDS)
+                            cricket_cache.set("cricapi:currentMatches", live_list, live_ttl)
+                            hits_used_cycle += 1
+                            for m in live_list:
+                                mid = m.get("id")
+                                if mid:
+                                    self._fixtures[mid] = m
+                        except QuotaExceededError as exc:
+                            self._meta["sync_paused_reason"] = str(exc)
+                            self._save_state()
+                            return {"ran": True, "hits_used": hits_used_cycle, "paused": str(exc)}
+                        except RuntimeError as exc:
+                            self._meta["last_error"] = str(exc)
+                    else:
+                        self._meta["sync_paused_reason"] = pause_reason
+
                 # Step 1: Rolling /series catalog discovery (1 page when due or empty)
                 catalog_age = time.time() - _parse_iso(self._catalog_updated_at)
                 need_catalog = (

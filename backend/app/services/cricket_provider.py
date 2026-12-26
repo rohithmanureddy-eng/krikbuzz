@@ -838,12 +838,14 @@ PAGE_SIZE = 25
 
 
 async def _fetch_all_current_matches(base: str, api_key: str) -> list[dict[str, Any]]:
-    """Fetch up to MAX_CURRENT_MATCH_PAGES of /currentMatches, deduplicated by id."""
+    """Fetch up to configured pages of /currentMatches, deduplicated by id."""
+    settings = get_settings()
+    max_pages = max(1, min(MAX_CURRENT_MATCH_PAGES, int(settings.cricket_live_max_pages)))
     seen_ids: set[str] = set()
     normalized: list[dict[str, Any]] = []
     offset = 0
 
-    for _page in range(MAX_CURRENT_MATCH_PAGES):
+    for _page in range(max_pages):
         data = await _get_json_with_retry(
             f"{base}/currentMatches",
             {"apikey": api_key, "offset": offset},
@@ -1081,6 +1083,9 @@ async def fetch_external_matches(
     base = settings.cricket_api_base_url.rstrip("/")
     ttl = max(settings.cricket_cache_ttl_seconds, MATCH_LIST_MIN_TTL_SECONDS)
 
+    from app.services.fixture_sync import fixture_sync_manager
+
+    synced_fixtures = fixture_sync_manager.get_synced_fixtures()
     current_matches = cricket_cache.get(cache_key)
     cached_current = current_matches is not None
     stale = False
@@ -1088,47 +1093,78 @@ async def fetch_external_matches(
     notice_message: str | None = None
 
     if current_matches is None:
-        try:
-            _check_quota_breaker()
-            current_matches = await _coalesce(
-                cache_key,
-                lambda: _fetch_all_current_matches(base, settings.cricket_api_key),
-            )
-            cricket_cache.set(cache_key, current_matches, ttl)
-        except QuotaExceededError as exc:
-            stale_matches = cricket_cache.get_stale(cache_key)
-            if stale_matches is None:
-                raise
-            current_matches = stale_matches
-            cached_current = True
+        # Check whether the quota breaker is already tripped or daily reserve is exhausted
+        # before even attempting an upstream call from a dashboard request.
+        quota_state = get_quota_status()
+        if quota_state.get("quota_exceeded"):
+            current_matches = cricket_cache.get_stale(cache_key) or []
+            cached_current = len(current_matches) > 0
             stale = True
             quota_exceeded = True
-            notice_message = f"{exc} Showing last cached match list."
+            notice_message = (
+                "Daily CricketData.org API quota reached (100 hits/day). "
+                "Your API key is valid — upstream requests are temporarily paused. "
+                + (
+                    "Showing last cached matches."
+                    if (current_matches or synced_fixtures)
+                    else "Cached match data will appear automatically once quota resets."
+                )
+            )
+        else:
+            try:
+                _check_quota_breaker()
+                current_matches = await _coalesce(
+                    cache_key,
+                    lambda: _fetch_all_current_matches(base, settings.cricket_api_key),
+                )
+                cricket_cache.set(cache_key, current_matches, ttl)
+            except QuotaExceededError as exc:
+                current_matches = cricket_cache.get_stale(cache_key) or []
+                cached_current = len(current_matches) > 0
+                stale = True
+                quota_exceeded = True
+                notice_message = f"{exc} " + (
+                    "Showing last cached matches."
+                    if (current_matches or synced_fixtures)
+                    else "Cached match data will appear automatically once quota resets."
+                )
+            except RuntimeError as exc:
+                stale_matches = cricket_cache.get_stale(cache_key)
+                if stale_matches is None and not synced_fixtures:
+                    raise
+                current_matches = stale_matches or []
+                cached_current = len(current_matches) > 0
+                stale = True
+                notice_message = f"Live provider temporarily unavailable ({exc}). Showing cached matches."
 
+    # Never trigger redundant /matches + /series + /series_info bursts from HTTP requests
+    # when the background sync manager already maintains synchronized fixtures.
     upcoming_matches = cricket_cache.get(upcoming_cache_key)
     cached_upcoming = upcoming_matches is not None
     if upcoming_matches is None:
-        try:
-            _check_quota_breaker()
-            upcoming_matches = await _coalesce(
-                upcoming_cache_key,
-                lambda: _fetch_upcoming_matches(base, settings.cricket_api_key),
-            )
-            cricket_cache.set(upcoming_cache_key, upcoming_matches, UPCOMING_MATCHES_CACHE_TTL_SECONDS)
-        except QuotaExceededError as exc:
-            upcoming_matches = cricket_cache.get_stale(upcoming_cache_key) or []
-            cached_upcoming = len(upcoming_matches) > 0
-            stale = True
-            quota_exceeded = True
-            if not notice_message:
-                notice_message = f"{exc} Upcoming fixtures may be incomplete or cached."
-        except RuntimeError:
-            upcoming_matches = cricket_cache.get_stale(upcoming_cache_key) or []
-            cached_upcoming = len(upcoming_matches) > 0
+        upcoming_matches = cricket_cache.get_stale(upcoming_cache_key) or []
+        cached_upcoming = len(upcoming_matches) > 0
+        if not synced_fixtures and not upcoming_matches and not quota_exceeded:
+            # Cold-start fallback only when NO background-synced fixtures exist yet.
+            try:
+                _check_quota_breaker()
+                upcoming_matches = await _coalesce(
+                    upcoming_cache_key,
+                    lambda: _fetch_upcoming_matches(base, settings.cricket_api_key),
+                )
+                cricket_cache.set(upcoming_cache_key, upcoming_matches, UPCOMING_MATCHES_CACHE_TTL_SECONDS)
+                cached_upcoming = True
+            except QuotaExceededError as exc:
+                upcoming_matches = cricket_cache.get_stale(upcoming_cache_key) or []
+                cached_upcoming = len(upcoming_matches) > 0
+                stale = True
+                quota_exceeded = True
+                if not notice_message:
+                    notice_message = f"{exc} Showing cached match data."
+            except RuntimeError:
+                upcoming_matches = cricket_cache.get_stale(upcoming_cache_key) or []
+                cached_upcoming = len(upcoming_matches) > 0
 
-    from app.services.fixture_sync import fixture_sync_manager
-
-    synced_fixtures = fixture_sync_manager.get_synced_fixtures()
     all_matches = _merge_matches(current_matches or [], (synced_fixtures or []) + (upcoming_matches or []))
     today_ist = datetime.now(IST).date().isoformat()
     sync_meta = fixture_sync_manager.get_sync_status()

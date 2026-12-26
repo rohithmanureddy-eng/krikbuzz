@@ -1,0 +1,190 @@
+"""Phase 17 regression tests: quota protection, graceful fallback, dedup, and background sync."""
+
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+import app.main as main_module
+from app import config
+from app.services.cricket_provider import (
+    QuotaExceededError,
+    _mark_quota_exceeded,
+    cricket_cache,
+    fetch_external_matches,
+    reset_quota_state,
+)
+from app.services.fixture_sync import FixtureSyncManager, fixture_sync_manager
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    settings = config.get_settings()
+    monkeypatch.setattr(settings, "redis_enabled", False)
+    monkeypatch.setattr(settings, "cricket_api_key", "test-key-p17")
+    monkeypatch.setattr(settings, "cricket_cache_ttl_seconds", 900)
+    monkeypatch.setattr(settings, "cricket_live_max_pages", 2)
+    monkeypatch.setattr(settings, "cricket_daily_hit_reserve", 15)
+    monkeypatch.setattr(settings, "cricket_sync_batch_size", 2)
+    cricket_cache._redis = None
+    cricket_cache.clear()
+    reset_quota_state()
+    fixture_sync_manager.clear_local_state()
+    yield
+    cricket_cache._redis = None
+    cricket_cache.clear()
+    reset_quota_state()
+    fixture_sync_manager.clear_local_state()
+
+
+def test_quota_exhausted_without_current_cache_returns_200_gracefully(monkeypatch) -> None:
+    """Dashboard must never return HTTP 429 when quota is exhausted; serve synced/stale or honest empty."""
+    _mark_quota_exceeded("hits today exceeded hits limit")
+
+    mock_fetch = AsyncMock(side_effect=AssertionError("Must not call upstream when breaker is active"))
+    monkeypatch.setattr("app.services.cricket_provider._get_json_with_retry", mock_fetch)
+
+    client = TestClient(main_module.app)
+    r_empty = client.get("/api/cricket/matches?category=live")
+    assert r_empty.status_code == 200
+    body = r_empty.json()
+    assert body["quota_exceeded"] is True
+    assert body["stale"] is True
+    assert body["matches"] == []
+    assert "quota" in body["message"].lower()
+    assert mock_fetch.await_count == 0
+
+    # Now populate background-synced fixture store -> dashboard serves cached matches with HTTP 200
+    fixture_sync_manager._fixtures["sync-live-1"] = {
+        "id": "sync-live-1",
+        "name": "India vs Australia, 1st T20I, Australia tour of India 2027",
+        "series": "Australia tour of India 2027",
+        "format": "t20",
+        "scope": "international",
+        "status": "live",
+        "status_text": "India opt to bat",
+        "date": "2026-12-26",
+        "date_gmt": "2026-12-26T13:30:00",
+        "teams": ["India", "Australia"],
+        "scores": [],
+        "is_demo": False,
+    }
+    r_fallback = client.get("/api/cricket/matches?category=live")
+    assert r_fallback.status_code == 200
+    fb = r_fallback.json()
+    assert fb["quota_exceeded"] is True
+    assert fb["total"] == 1
+    assert fb["matches"][0]["id"] == "sync-live-1"
+    assert mock_fetch.await_count == 0
+
+
+def test_dashboard_skips_redundant_upcoming_calls_when_synced_fixtures_exist(monkeypatch) -> None:
+    fixture_sync_manager._fixtures["sync-up-1"] = {
+        "id": "sync-up-1",
+        "name": "Services vs Haryana, Vijay Hazare Trophy Elite 2026-27",
+        "series": "Vijay Hazare Trophy Elite 2026-27",
+        "format": "odi",
+        "scope": "domestic",
+        "status": "upcoming",
+        "status_text": "Match not started",
+        "date": "2099-01-10",
+        "date_gmt": "2099-01-10T03:30:00",
+        "teams": ["Services", "Haryana"],
+        "scores": [],
+        "is_demo": False,
+    }
+
+    calls: list[str] = []
+
+    async def fake_fetch(url, _params, **_kwargs):
+        calls.append(url.rsplit("/", 1)[-1])
+        return {"info": {"totalRows": 0}, "data": []}
+
+    monkeypatch.setattr("app.services.cricket_provider._get_json_with_retry", fake_fetch)
+
+    res = asyncio.run(fetch_external_matches(category="upcoming"))
+    assert calls == ["currentMatches"]
+    assert res["total"] == 1
+    assert res["matches"][0]["id"] == "sync-up-1"
+
+
+def test_concurrent_visitors_coalesce_to_single_current_matches_call(monkeypatch) -> None:
+    calls = 0
+
+    async def slow_fetch(url, _params, **_kwargs):
+        nonlocal calls
+        if url.endswith("/currentMatches"):
+            calls += 1
+            await asyncio.sleep(0.05)
+            return {
+                "info": {"totalRows": 1},
+                "data": [
+                    {
+                        "id": "c-1",
+                        "name": "India vs England, 1st Test, England tour of India 2027",
+                        "matchType": "test",
+                        "status": "Day 1: Lunch",
+                        "matchStarted": True,
+                        "matchEnded": False,
+                        "teams": ["India", "England"],
+                    }
+                ],
+            }
+        return {"info": {"totalRows": 0}, "data": []}
+
+    monkeypatch.setattr("app.services.cricket_provider._get_json_with_retry", slow_fetch)
+    fixture_sync_manager._fixtures["seed"] = {
+        "id": "seed",
+        "name": "Seed Match",
+        "series": "Ranji Trophy 2027",
+        "format": "test",
+        "scope": "domestic",
+        "status": "upcoming",
+        "date": "2099-01-01",
+        "date_gmt": "2099-01-01T04:00:00",
+        "is_demo": False,
+    }
+
+    async def run():
+        return await asyncio.gather(*[fetch_external_matches(category="live") for _ in range(6)])
+
+    results = asyncio.run(run())
+    assert calls == 1
+    assert all(r["total"] == 1 for r in results)
+
+
+def test_background_sync_refreshes_current_matches_and_respects_quota(monkeypatch) -> None:
+    seen: list[str] = []
+
+    async def fake_fetch(url, _params, **_kwargs):
+        ep = url.rsplit("/", 1)[-1]
+        seen.append(ep)
+        if ep == "currentMatches":
+            return {
+                "info": {"totalRows": 1, "hitsToday": 10, "hitsLimit": 100},
+                "data": [
+                    {
+                        "id": "live-bg-1",
+                        "name": "Team A vs Team B, Big Bash League 2027",
+                        "matchType": "t20",
+                        "status": "Live",
+                        "matchStarted": True,
+                        "matchEnded": False,
+                        "teams": ["Team A", "Team B"],
+                    }
+                ],
+            }
+        if ep == "series":
+            return {"info": {"totalRows": 0, "hitsToday": 11, "hitsLimit": 100}, "data": []}
+        return {"info": {"totalRows": 0}, "data": []}
+
+    monkeypatch.setattr("app.services.cricket_provider._get_json_with_retry", fake_fetch)
+    mgr = FixtureSyncManager()
+    out = asyncio.run(mgr.run_sync_cycle())
+    assert out["ran"] is True
+    assert "currentMatches" in seen
+    assert cricket_cache.get("cricapi:currentMatches") is not None
+    assert "live-bg-1" in mgr._fixtures
