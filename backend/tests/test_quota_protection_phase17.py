@@ -234,3 +234,52 @@ def test_adaptive_throttling_and_auto_resume_after_quota_reset(monkeypatch) -> N
     assert resumed["status"]["last_success_at"] is not None
     assert resumed["status"]["next_sync_interval_seconds"] == 900
     assert resumed["status"]["effective_batch_size"] == 4
+
+
+def test_proactive_breaker_trips_at_limit_and_status_reports_redis_reason() -> None:
+    from app.services.cricket_provider import get_quota_status, record_quota_usage_from_payload
+
+    # Hitting 100/100 on a 200 OK response immediately trips the breaker to prevent 101-114 overshoot.
+    record_quota_usage_from_payload({"info": {"hitsToday": 100, "hitsLimit": 100}})
+    qs = get_quota_status()
+    assert qs["quota_exceeded"] is True
+    assert qs["hits_remaining"] == 0
+
+    client = TestClient(main_module.app)
+    status = client.get("/api/cricket/status").json()
+    assert status["cache_backend"] == "memory"
+    assert status["cache_fallback_reason"] == "redis_disabled"
+
+
+def test_same_day_cooldown_expiry_keeps_breaker_active_and_next_utc_day_resets(monkeypatch) -> None:
+    """Cooldown expiry must not wipe same-day hits_today=100; new UTC day auto-clears breaker."""
+    from datetime import datetime, timedelta, timezone
+    from app.services import cricket_provider as cp
+
+    cp.record_quota_usage_from_payload({"info": {"hitsToday": 100, "hitsLimit": 100}})
+    assert cp._is_quota_breaker_active() is True
+
+    # Force local cooldown timer to appear expired on the SAME UTC day.
+    cp._quota_state["cooldown_until"] = 0.0
+    assert cp._is_quota_breaker_active() is True
+    assert cp.get_quota_status()["hits_today"] == 100
+
+    # Simulate the clock rolling to the next UTC day -> breaker auto-clears.
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
+    cp._quota_usage["date_utc"] = yesterday
+    assert cp._is_quota_breaker_active() is False
+    assert cp.get_quota_status()["quota_exceeded"] is False
+    assert cp.get_quota_status()["hits_today"] == 0
+
+
+def test_scorecard_blocks_upstream_when_remaining_budget_below_cost(monkeypatch) -> None:
+    """A 10-hit scorecard call must not push 95/100 usage over the daily 100-hit limit."""
+    from app.services.cricket_provider import fetch_external_match_detail, record_quota_usage_from_payload
+
+    record_quota_usage_from_payload({"info": {"hitsToday": 95, "hitsLimit": 100}})
+    mock_fetch = AsyncMock(side_effect=AssertionError("Must not call scorecard when only 5 hits remain"))
+    monkeypatch.setattr("app.services.cricket_provider._get_json_with_retry", mock_fetch)
+
+    with pytest.raises(QuotaExceededError):
+        asyncio.run(fetch_external_match_detail("match-95"))
+    assert mock_fetch.await_count == 0

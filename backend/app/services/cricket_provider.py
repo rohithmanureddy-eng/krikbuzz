@@ -12,7 +12,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -119,7 +119,9 @@ class QuotaExceededError(RuntimeError):
     """Raised when the external provider reports daily/rate quota exhaustion."""
 
 
-QUOTA_COOLDOWN_SECONDS = 900  # 15 minutes before probing provider again
+QUOTA_COOLDOWN_SECONDS = 900  # 15 minutes for ambiguous/rate-limit errors
+SCORECARD_ESTIMATED_HITS = 10
+SQUAD_ESTIMATED_HITS = 10
 MATCH_LIST_MIN_TTL_SECONDS = 300
 UPCOMING_MATCHES_CACHE_TTL_SECONDS = 21600  # 6 hours to protect daily free-tier quota
 COMPLETED_SCORECARD_TTL_SECONDS = 86400  # 24 hours
@@ -133,21 +135,31 @@ REDIS_QUOTA_KEY = "krikbuzz:cricket:quota_breaker"
 REDIS_QUOTA_USAGE_KEY = "krikbuzz:cricket:quota_usage"
 
 
+_last_redis_error: str | None = None
+
+
 def _create_redis_client() -> redis.Redis | None:
-    """Create a short-timeout Redis client when REDIS_ENABLED is true."""
+    """Create a resilient Redis client when REDIS_ENABLED is true."""
+    global _last_redis_error
     settings = get_settings()
-    if not settings.redis_enabled or not (settings.redis_url or "").strip():
+    if not settings.redis_enabled:
+        _last_redis_error = "redis_disabled"
+        return None
+    if not (settings.redis_url or "").strip():
+        _last_redis_error = "empty_redis_url"
         return None
     try:
         client = redis.Redis.from_url(
             settings.redis_url,
             decode_responses=True,
-            socket_connect_timeout=1.5,
-            socket_timeout=1.5,
+            socket_connect_timeout=3.0,
+            socket_timeout=3.0,
         )
         client.ping()
+        _last_redis_error = None
         return client
     except Exception as exc:
+        _last_redis_error = type(exc).__name__
         logger.warning("Redis unavailable for cricket cache (%s); using in-memory fallback.", type(exc).__name__)
         return None
 
@@ -165,8 +177,10 @@ class TTLCache:
         self._redis_retry_at: float = 0.0
 
     def _get_redis(self) -> redis.Redis | None:
+        global _last_redis_error
         settings = get_settings()
         if not settings.redis_enabled:
+            _last_redis_error = "redis_disabled"
             return None
         if self._redis is not None:
             return self._redis
@@ -180,6 +194,8 @@ class TTLCache:
         return None
 
     def _drop_redis(self, exc: Exception) -> None:
+        global _last_redis_error
+        _last_redis_error = type(exc).__name__
         logger.warning("Redis cache operation failed (%s); falling back to memory.", type(exc).__name__)
         self._redis = None
         self._redis_retry_at = time.monotonic() + 30.0
@@ -266,6 +282,27 @@ _quota_usage: dict[str, Any] = {
 }
 
 
+def _seconds_until_next_utc_day(now_utc: datetime | None = None) -> int:
+    """Return seconds remaining until 00:00 UTC next day (when CricAPI resets daily hits)."""
+    ref = now_utc or datetime.now(timezone.utc)
+    next_day = (ref + timedelta(days=1)).replace(hour=0, minute=0, second=5, microsecond=0)
+    return max(60, int((next_day - ref).total_seconds()))
+
+
+def _clear_quota_breaker() -> None:
+    """Clear only the breaker flag without wiping recorded same-day usage."""
+    _quota_state["exceeded"] = False
+    _quota_state["cooldown_until"] = 0.0
+    _quota_state["reason"] = ""
+    _quota_state["detected_at"] = None
+    r = cricket_cache._get_redis()
+    if r is not None:
+        try:
+            r.delete(REDIS_QUOTA_KEY)
+        except Exception as exc:
+            cricket_cache._drop_redis(exc)
+
+
 def record_quota_usage_from_payload(payload: Any) -> None:
     """Persist hitsToday/hitsLimit from CricAPI response info into memory & Redis."""
     if not isinstance(payload, dict):
@@ -291,6 +328,16 @@ def record_quota_usage_from_payload(payload: Any) -> None:
             r.set(REDIS_QUOTA_USAGE_KEY, json.dumps(_quota_usage), ex=86400)
         except Exception as exc:
             cricket_cache._drop_redis(exc)
+
+    # Proactively trip the quota breaker until next UTC midnight as soon as hitsToday
+    # reaches hitsLimit so subsequent calls never overshoot the daily cap (e.g. 114/100).
+    eff_today = _quota_usage.get("hits_today")
+    eff_limit = _quota_usage.get("hits_limit")
+    if isinstance(eff_today, int) and isinstance(eff_limit, int) and eff_limit > 0 and eff_today >= eff_limit:
+        _mark_quota_exceeded(
+            f"Daily quota reached ({eff_today}/{eff_limit}).",
+            cooldown_seconds=_seconds_until_next_utc_day(),
+        )
 
 
 def get_quota_usage() -> dict[str, Any]:
@@ -383,10 +430,11 @@ def _load_quota_state_from_redis() -> dict[str, Any] | None:
         return None
 
 
-def _mark_quota_exceeded(reason: str) -> None:
+def _mark_quota_exceeded(reason: str, *, cooldown_seconds: int | None = None) -> None:
     detected_at = datetime.now(timezone.utc).isoformat()
+    ttl = max(60, int(cooldown_seconds if cooldown_seconds is not None else QUOTA_COOLDOWN_SECONDS))
     _quota_state["exceeded"] = True
-    _quota_state["cooldown_until"] = time.monotonic() + QUOTA_COOLDOWN_SECONDS
+    _quota_state["cooldown_until"] = time.monotonic() + ttl
     _quota_state["reason"] = reason
     _quota_state["detected_at"] = detected_at
     r = cricket_cache._get_redis()
@@ -401,14 +449,38 @@ def _mark_quota_exceeded(reason: str) -> None:
                         "detected_at": detected_at,
                     }
                 ),
-                ex=QUOTA_COOLDOWN_SECONDS,
+                ex=ttl,
             )
         except Exception as exc:
             cricket_cache._drop_redis(exc)
-    logger.warning("CricketData.org quota breaker tripped: %s", reason)
+    logger.warning("CricketData.org quota breaker tripped for %ss: %s", ttl, reason)
 
 
 def _is_quota_breaker_active() -> bool:
+    today_utc = datetime.now(timezone.utc).date().isoformat()
+    # If recorded usage belongs to a previous UTC day, CricAPI has reset daily hits;
+    # clear only the breaker flag so background sync resumes automatically.
+    usage_date = _quota_usage.get("date_utc")
+    if usage_date and usage_date != today_utc and _quota_state["exceeded"]:
+        _clear_quota_breaker()
+        return False
+
+    # Same-day hard cap: even if a temporary cooldown expires, never probe upstream
+    # again on the same UTC day when hits_today >= hits_limit.
+    eff_today = _quota_usage.get("hits_today")
+    eff_limit = _quota_usage.get("hits_limit")
+    if (
+        (usage_date is None or usage_date == today_utc)
+        and isinstance(eff_today, int)
+        and isinstance(eff_limit, int)
+        and eff_limit > 0
+        and eff_today >= eff_limit
+    ):
+        _quota_state["exceeded"] = True
+        if not _quota_state["reason"]:
+            _quota_state["reason"] = f"Daily quota reached ({eff_today}/{eff_limit})."
+        return True
+
     redis_state = _load_quota_state_from_redis()
     if redis_state is not None:
         _quota_state["exceeded"] = True
@@ -418,17 +490,25 @@ def _is_quota_breaker_active() -> bool:
     if _quota_state["exceeded"] and time.monotonic() < _quota_state["cooldown_until"]:
         return True
     if _quota_state["exceeded"]:
-        reset_quota_state()
+        # Preserve recorded usage when cooldown expires so same-day exhaustion isn't forgotten.
+        _clear_quota_breaker()
     return False
 
 
-def _check_quota_breaker() -> None:
-    if not _is_quota_breaker_active():
-        return
-    raise QuotaExceededError(
-        "Daily CricketData.org API quota reached (100 hits/day). "
-        "Your API key is valid — upstream requests are temporarily paused to protect your quota."
-    )
+def _check_quota_breaker(*, estimated_hits: int = 1) -> None:
+    if _is_quota_breaker_active():
+        raise QuotaExceededError(
+            "Daily CricketData.org API quota reached (100 hits/day). "
+            "Your API key is valid — upstream requests are temporarily paused to protect your quota."
+        )
+    if estimated_hits > 1:
+        usage = get_quota_usage()
+        remaining = usage.get("hits_remaining")
+        if isinstance(remaining, int) and remaining < estimated_hits:
+            raise QuotaExceededError(
+                f"Insufficient daily CricketData.org quota remaining ({remaining} left, "
+                f"requires {estimated_hits}). Upstream request paused to prevent quota overrun."
+            )
 
 
 def get_quota_status() -> dict[str, Any]:
@@ -783,7 +863,12 @@ async def _get_json_with_retry(
                 if isinstance(payload, dict) and payload.get("status") == "failure":
                     reason = str(payload.get("reason") or "Provider returned failure status.")
                     if _is_quota_exceeded_message(reason):
-                        _mark_quota_exceeded(reason)
+                        low_reason = reason.lower()
+                        is_daily = "hits today" in low_reason or "hits limit" in low_reason
+                        _mark_quota_exceeded(
+                            reason,
+                            cooldown_seconds=_seconds_until_next_utc_day() if is_daily else QUOTA_COOLDOWN_SECONDS,
+                        )
                         raise QuotaExceededError(
                             "Daily CricketData.org API quota reached (100 hits/day). "
                             "Your API key is valid — upstream requests are temporarily paused."
@@ -804,11 +889,13 @@ def get_provider_status() -> dict[str, Any]:
     from app.services.fixture_sync import fixture_sync_manager
 
     sync_meta = fixture_sync_manager.get_sync_status()
+    backend = cricket_cache.backend_name
     return {
         "provider": settings.cricket_api_provider,
         "cricket_api_configured": _is_key_configured(settings.cricket_api_key),
         "news_api_configured": _is_key_configured(settings.news_api_key),
-        "cache_backend": cricket_cache.backend_name,
+        "cache_backend": backend,
+        "cache_fallback_reason": None if backend == "redis" else _last_redis_error,
         "cache_ttl_seconds": max(settings.cricket_cache_ttl_seconds, MATCH_LIST_MIN_TTL_SECONDS),
         "upcoming_cache_ttl_seconds": UPCOMING_MATCHES_CACHE_TTL_SECONDS,
         "timezone": "Asia/Kolkata",
@@ -1242,7 +1329,7 @@ async def fetch_external_match_detail(external_id: str) -> dict[str, Any]:
 
     base = settings.cricket_api_base_url.rstrip("/")
     try:
-        _check_quota_breaker()
+        _check_quota_breaker(estimated_hits=SCORECARD_ESTIMATED_HITS)
         data = await _coalesce(
             cache_key,
             lambda: _get_json_with_retry(
@@ -1656,7 +1743,7 @@ async def fetch_external_match_squad(external_id: str) -> dict[str, Any]:
 
     base = settings.cricket_api_base_url.rstrip("/")
     try:
-        _check_quota_breaker()
+        _check_quota_breaker(estimated_hits=SQUAD_ESTIMATED_HITS)
         data = await _coalesce(
             cache_key,
             lambda: _get_json_with_retry(
