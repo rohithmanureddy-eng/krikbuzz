@@ -23,13 +23,23 @@ class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
+def normalize_database_url(database_url: str) -> str:
+    """Normalize provider postgres:// / postgresql:// URLs for SQLAlchemy + psycopg3."""
+    if database_url.startswith("postgres://"):
+        return "postgresql+psycopg://" + database_url[len("postgres://") :]
+    if database_url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + database_url[len("postgresql://") :]
+    return database_url
+
+
 def build_engine(database_url: str) -> Engine:
     """Create a configured SQLAlchemy engine for PostgreSQL or SQLite."""
-    is_sqlite = database_url.startswith("sqlite")
+    normalized_url = normalize_database_url(database_url)
+    is_sqlite = normalized_url.startswith("sqlite")
     connect_args = {"check_same_thread": False} if is_sqlite else {}
 
     eng = create_engine(
-        database_url,
+        normalized_url,
         connect_args=connect_args,
         pool_pre_ping=not is_sqlite,
         future=True,

@@ -27,16 +27,18 @@ DEFAULT_ALEMBIC_URL_PREFIX = (
 
 def get_database_url() -> str:
     """Resolve DB URL from Alembic -x override, explicit config URL, env, or app settings."""
+    from app.database import normalize_database_url
+
     x_url = context.get_x_argument(as_dictionary=True).get("db_url")
     if x_url:
-        return x_url
+        return normalize_database_url(x_url)
     cfg_url = config.get_main_option("sqlalchemy.url")
     if cfg_url and not cfg_url.startswith(DEFAULT_ALEMBIC_URL_PREFIX):
-        return cfg_url
+        return normalize_database_url(cfg_url)
     env_url = os.getenv("DATABASE_URL")
     if env_url:
-        return env_url
-    return get_settings().database_url
+        return normalize_database_url(env_url)
+    return normalize_database_url(get_settings().database_url)
 
 
 def run_migrations_offline() -> None:
