@@ -251,12 +251,14 @@ def build_match_scoreboard(db: Session, match_id: str) -> Optional[MatchScoreboa
         innings_reads[-1] if innings_reads else None,
     )
 
-    all_balls = db.scalars(
-        select(Ball).where(Ball.match_id == match_id).order_by(Ball.seq.asc())
+    # Only the current innings is aggregated below; never load the whole history,
+    # which grows without bound while the demo simulator runs.
+    latest_seq = get_next_seq(db, match_id) - 1
+    current_balls = db.scalars(
+        select(Ball)
+        .where(Ball.match_id == match_id, Ball.innings == match.current_innings)
+        .order_by(Ball.seq.asc())
     ).all()
-    latest_seq = all_balls[-1].seq if all_balls else 0
-
-    current_balls = [b for b in all_balls if b.innings == match.current_innings]
 
     bat_map: dict[str, dict[str, int | bool]] = {}
     bowl_map: dict[str, dict[str, int]] = {}
