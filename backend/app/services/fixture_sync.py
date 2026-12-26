@@ -213,7 +213,12 @@ class FixtureSyncManager:
         return list(self._fixtures.values())
 
     def get_sync_status(self) -> dict[str, Any]:
-        from app.services.cricket_provider import _classify_scope, get_quota_status
+        from app.services.cricket_provider import (
+            _classify_scope,
+            _is_key_configured,
+            get_cooldown_status,
+            get_quota_status,
+        )
 
         settings = get_settings()
         self._load_state()
@@ -241,6 +246,39 @@ class FixtureSyncManager:
             coverage_by_scope[sc] = coverage_by_scope.get(sc, 0) + 1
 
         quota = get_quota_status()
+        cooldown = get_cooldown_status()
+        configured = _is_key_configured(settings.cricket_api_key)
+        provider_available = not quota.get("quota_exceeded") and not cooldown.get("cooldown_active")
+        ok_budget, _budget_reason = self._has_sync_budget()
+        raw_paused_reason = self._meta.get("sync_paused_reason")
+
+        if not settings.cricket_sync_enabled:
+            sync_state = "disabled"
+        elif not configured:
+            sync_state = "unconfigured"
+        elif cooldown.get("cooldown_active"):
+            sync_state = "cooldown"
+        elif quota.get("quota_exceeded"):
+            sync_state = "quota_exceeded"
+        elif not ok_budget:
+            sync_state = "reserve_paused"
+        elif raw_paused_reason:
+            # Previously paused, but neither cooldown nor quota nor reserve is blocking now.
+            sync_state = "ready_to_resume"
+        else:
+            sync_state = "active"
+
+        stale_pause_reason = bool(
+            raw_paused_reason
+            and provider_available
+            and ok_budget
+            and (
+                "quota" in raw_paused_reason.lower()
+                or "blocked" in raw_paused_reason.lower()
+                or "cooldown" in raw_paused_reason.lower()
+            )
+        )
+
         catalog_complete = (
             self._catalog_total_rows > 0
             and self._catalog_offset >= self._catalog_total_rows
@@ -267,9 +305,17 @@ class FixtureSyncManager:
 
         return {
             "enabled": bool(settings.cricket_sync_enabled),
+            "sync_state": sync_state,
+            "provider_available": provider_available,
+            "can_resume": bool(settings.cricket_sync_enabled and configured and ok_budget),
+            "cooldown_active": bool(cooldown.get("cooldown_active")),
+            "cooldown_until": cooldown.get("cooldown_until"),
+            "cooldown_remaining_seconds": cooldown.get("cooldown_remaining_seconds", 0),
+            "cooldown_reason": cooldown.get("cooldown_reason"),
             "last_sync_at": self._meta.get("last_sync_at"),
             "last_success_at": self._meta.get("last_success_at"),
-            "sync_paused_reason": self._meta.get("sync_paused_reason"),
+            "sync_paused_reason": raw_paused_reason,
+            "stale_pause_reason": stale_pause_reason,
             "last_error": self._meta.get("last_error"),
             "series_discovered": series_total,
             "series_synced": synced,
@@ -290,11 +336,19 @@ class FixtureSyncManager:
 
     # --- Quota check & adaptive throttling ---
     def _has_sync_budget(self) -> tuple[bool, str | None]:
-        from app.services.cricket_provider import get_quota_status
+        from app.services.cricket_provider import get_cooldown_status, get_quota_status
 
+        cd = get_cooldown_status()
+        if cd.get("cooldown_active"):
+            mins = max(1, (int(cd.get("cooldown_remaining_seconds") or 0) + 59) // 60)
+            return (
+                False,
+                f"Provider temporary cooldown active ({cd.get('cooldown_reason') or 'blocked'}). "
+                f"Paused for ~{mins} min.",
+            )
         q = get_quota_status()
         if q.get("quota_exceeded"):
-            return False, "Provider quota breaker is active."
+            return False, q.get("reason") or "Provider quota breaker is active."
         remaining = q.get("hits_remaining")
         reserve = q.get("sync_reserve_hits", 15)
         if isinstance(remaining, int) and remaining <= reserve:
@@ -307,11 +361,15 @@ class FixtureSyncManager:
 
     def _effective_batch_size(self) -> int:
         """Throttle series_info batch size automatically when remaining quota is low."""
-        from app.services.cricket_provider import get_quota_status
+        from app.services.cricket_provider import get_cooldown_status, get_quota_status
 
         settings = get_settings()
+        if get_cooldown_status().get("cooldown_active"):
+            return 0
         base_batch = max(1, int(settings.cricket_sync_batch_size))
         q = get_quota_status()
+        if q.get("quota_exceeded"):
+            return 0
         remaining = q.get("hits_remaining")
         reserve = int(q.get("sync_reserve_hits", settings.cricket_daily_hit_reserve))
         if not isinstance(remaining, int):
@@ -323,11 +381,15 @@ class FixtureSyncManager:
         return base_batch
 
     def _next_sleep_seconds(self) -> int:
-        """Slow down background sync when quota is low; wait up to 1h when paused."""
-        from app.services.cricket_provider import get_quota_status
+        """Slow down background sync when quota is low; respect provider cooldown duration."""
+        from app.services.cricket_provider import get_cooldown_status, get_quota_status
 
         settings = get_settings()
         base_interval = max(60, int(settings.cricket_sync_interval_seconds))
+        cd = get_cooldown_status()
+        if cd.get("cooldown_active"):
+            rem = int(cd.get("cooldown_remaining_seconds") or 0)
+            return min(3600, max(60, rem + 10))
         q = get_quota_status()
         if q.get("quota_exceeded"):
             return min(3600, max(base_interval, 1800))
@@ -368,6 +430,7 @@ class FixtureSyncManager:
         """Run one quota-safe, distributed-locked discovery & fixture sync cycle."""
         from app.services.cricket_provider import (
             IST,
+            ProviderCooldownError,
             QuotaExceededError,
             _classify_scope,
             _get_json_with_retry,
@@ -413,6 +476,7 @@ class FixtureSyncManager:
                 # so dashboard visitors always hit Redis instead of burning upstream quota.
                 from app.services.cricket_provider import (
                     MATCH_LIST_MIN_TTL_SECONDS,
+                    _coalesce,
                     _fetch_all_current_matches,
                     cricket_cache,
                 )
@@ -421,7 +485,10 @@ class FixtureSyncManager:
                     ok, pause_reason = self._has_sync_budget()
                     if ok:
                         try:
-                            live_list = await _fetch_all_current_matches(base, api_key)
+                            live_list = await _coalesce(
+                                "cricapi:currentMatches",
+                                lambda: _fetch_all_current_matches(base, api_key),
+                            )
                             live_ttl = max(settings.cricket_cache_ttl_seconds, MATCH_LIST_MIN_TTL_SECONDS)
                             cricket_cache.set("cricapi:currentMatches", live_list, live_ttl)
                             hits_used_cycle += 1
@@ -429,10 +496,10 @@ class FixtureSyncManager:
                                 mid = m.get("id")
                                 if mid:
                                     self._fixtures[mid] = m
-                        except QuotaExceededError as exc:
+                        except (QuotaExceededError, ProviderCooldownError) as exc:
                             self._meta["sync_paused_reason"] = str(exc)
                             self._save_state()
-                            return {"ran": True, "hits_used": hits_used_cycle, "paused": str(exc)}
+                            return {"ran": True, "hits_used": hits_used_cycle, "paused": str(exc), "status": self.get_sync_status()}
                         except RuntimeError as exc:
                             self._meta["last_error"] = str(exc)
                     else:
@@ -502,10 +569,10 @@ class FixtureSyncManager:
                             ):
                                 self._catalog_offset = 0
                             self._catalog_updated_at = _now_iso()
-                        except QuotaExceededError as exc:
+                        except (QuotaExceededError, ProviderCooldownError) as exc:
                             self._meta["sync_paused_reason"] = str(exc)
                             self._save_state()
-                            return {"ran": True, "hits_used": hits_used_cycle, "paused": str(exc)}
+                            return {"ran": True, "hits_used": hits_used_cycle, "paused": str(exc), "status": self.get_sync_status()}
                         except RuntimeError as exc:
                             self._meta["last_error"] = str(exc)
 
@@ -534,7 +601,7 @@ class FixtureSyncManager:
                             {"apikey": api_key, "id": sid},
                         )
                         hits_used_cycle += 1
-                    except QuotaExceededError as exc:
+                    except (QuotaExceededError, ProviderCooldownError) as exc:
                         self._meta["sync_paused_reason"] = str(exc)
                         break
                     except RuntimeError as exc:

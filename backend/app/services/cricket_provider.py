@@ -119,7 +119,11 @@ class QuotaExceededError(RuntimeError):
     """Raised when the external provider reports daily/rate quota exhaustion."""
 
 
-QUOTA_COOLDOWN_SECONDS = 900  # 15 minutes for ambiguous/rate-limit errors
+class ProviderCooldownError(RuntimeError):
+    """Raised when the external provider temporarily blocks requests (e.g. 15-minute cooldown)."""
+
+
+QUOTA_COOLDOWN_SECONDS = 900  # 15 minutes default for temporary provider blocks
 SCORECARD_ESTIMATED_HITS = 10
 SQUAD_ESTIMATED_HITS = 10
 MATCH_LIST_MIN_TTL_SECONDS = 300
@@ -133,6 +137,7 @@ REDIS_KEY_PREFIX = "krikbuzz:cricket:cache:"
 REDIS_STALE_PREFIX = "krikbuzz:cricket:stale:"
 REDIS_QUOTA_KEY = "krikbuzz:cricket:quota_breaker"
 REDIS_QUOTA_USAGE_KEY = "krikbuzz:cricket:quota_usage"
+REDIS_COOLDOWN_KEY = "krikbuzz:cricket:provider_cooldown"
 
 
 _last_redis_error: str | None = None
@@ -280,6 +285,12 @@ _quota_usage: dict[str, Any] = {
     "date_utc": None,
     "updated_at": None,
 }
+_provider_cooldown: dict[str, Any] = {
+    "active": False,
+    "until_epoch": 0.0,
+    "reason": "",
+    "detected_at": None,
+}
 
 
 def _seconds_until_next_utc_day(now_utc: datetime | None = None) -> int:
@@ -390,12 +401,148 @@ def reset_quota_state() -> None:
     _quota_usage["hits_limit"] = None
     _quota_usage["date_utc"] = None
     _quota_usage["updated_at"] = None
+    _provider_cooldown["active"] = False
+    _provider_cooldown["until_epoch"] = 0.0
+    _provider_cooldown["reason"] = ""
+    _provider_cooldown["detected_at"] = None
     r = cricket_cache._get_redis()
     if r is not None:
         try:
-            r.delete(REDIS_QUOTA_KEY, REDIS_QUOTA_USAGE_KEY)
+            r.delete(REDIS_QUOTA_KEY, REDIS_QUOTA_USAGE_KEY, REDIS_COOLDOWN_KEY)
         except Exception as exc:
             cricket_cache._drop_redis(exc)
+
+
+def _clear_provider_cooldown() -> None:
+    _provider_cooldown["active"] = False
+    _provider_cooldown["until_epoch"] = 0.0
+    _provider_cooldown["reason"] = ""
+    _provider_cooldown["detected_at"] = None
+    r = cricket_cache._get_redis()
+    if r is not None:
+        try:
+            r.delete(REDIS_COOLDOWN_KEY)
+        except Exception as exc:
+            cricket_cache._drop_redis(exc)
+
+
+def _parse_cooldown_seconds(msg: str) -> int | None:
+    """Detect CricAPI temporary blocks like 'Blocked for 15 minutes' and return duration in seconds."""
+    low = (msg or "").lower()
+    m = re.search(
+        r"blocked\s+(?:for\s+)?(\d+)\s*(second|sec|minute|min|hour|hr)s?",
+        low,
+    )
+    if m:
+        qty = max(1, int(m.group(1)))
+        unit = m.group(2)
+        if unit.startswith("h"):
+            return qty * 3600
+        if unit.startswith("m"):
+            return qty * 60
+        return qty
+    if any(
+        phrase in low
+        for phrase in (
+            "blocked for",
+            "temporarily blocked",
+            "too many requests",
+            "try again after",
+            "try again in",
+        )
+    ):
+        return QUOTA_COOLDOWN_SECONDS
+    return None
+
+
+def _mark_provider_cooldown(reason: str, duration_seconds: int = QUOTA_COOLDOWN_SECONDS) -> None:
+    now_epoch = time.time()
+    ttl = max(60, int(duration_seconds))
+    until_epoch = now_epoch + ttl
+    detected_at = datetime.fromtimestamp(now_epoch, tz=timezone.utc).isoformat()
+    _provider_cooldown["active"] = True
+    _provider_cooldown["until_epoch"] = until_epoch
+    _provider_cooldown["reason"] = reason
+    _provider_cooldown["detected_at"] = detected_at
+    r = cricket_cache._get_redis()
+    if r is not None:
+        try:
+            r.set(
+                REDIS_COOLDOWN_KEY,
+                json.dumps(
+                    {
+                        "active": True,
+                        "until_epoch": until_epoch,
+                        "reason": reason,
+                        "detected_at": detected_at,
+                    }
+                ),
+                ex=ttl,
+            )
+        except Exception as exc:
+            cricket_cache._drop_redis(exc)
+    logger.warning("CricketData.org temporary cooldown active for %ss: %s", ttl, reason)
+
+
+def get_cooldown_status() -> dict[str, Any]:
+    """Return current provider temporary cooldown state (separate from daily quota)."""
+    now_epoch = time.time()
+    r = cricket_cache._get_redis()
+    if r is not None:
+        try:
+            raw = r.get(REDIS_COOLDOWN_KEY)
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("active"):
+                    until_ep = float(parsed.get("until_epoch") or 0.0)
+                    if until_ep > now_epoch:
+                        _provider_cooldown["active"] = True
+                        _provider_cooldown["until_epoch"] = until_ep
+                        _provider_cooldown["reason"] = str(parsed.get("reason") or "")
+                        _provider_cooldown["detected_at"] = parsed.get("detected_at")
+                    else:
+                        _clear_provider_cooldown()
+        except Exception as exc:
+            cricket_cache._drop_redis(exc)
+
+    if _provider_cooldown["active"] and _provider_cooldown["until_epoch"] <= now_epoch:
+        _clear_provider_cooldown()
+
+    active = bool(_provider_cooldown["active"])
+    until_ep = float(_provider_cooldown["until_epoch"]) if active else 0.0
+    remaining = max(0, int(round(until_ep - now_epoch))) if active else 0
+    return {
+        "cooldown_active": active,
+        "cooldown_until": (
+            datetime.fromtimestamp(until_ep, tz=timezone.utc).isoformat() if active else None
+        ),
+        "cooldown_remaining_seconds": remaining,
+        "cooldown_reason": (_provider_cooldown["reason"] or None) if active else None,
+        "cooldown_detected_at": _provider_cooldown["detected_at"] if active else None,
+    }
+
+
+def _is_provider_cooldown_active() -> bool:
+    return bool(get_cooldown_status()["cooldown_active"])
+
+
+def is_provider_available() -> tuple[bool, str | None]:
+    """Return (available, reason) checking BOTH temporary cooldown and daily quota."""
+    cd = get_cooldown_status()
+    if cd["cooldown_active"]:
+        mins = max(1, (cd["cooldown_remaining_seconds"] + 59) // 60)
+        return (
+            False,
+            f"Provider temporary cooldown active ({cd['cooldown_reason'] or 'blocked'}). "
+            f"Retry allowed in ~{mins} min.",
+        )
+    if _is_quota_breaker_active():
+        return (
+            False,
+            _quota_state["reason"]
+            or "Daily CricketData.org API quota reached (100 hits/day).",
+        )
+    return True, None
 
 
 def _is_quota_exceeded_message(msg: str) -> bool:
@@ -496,6 +643,13 @@ def _is_quota_breaker_active() -> bool:
 
 
 def _check_quota_breaker(*, estimated_hits: int = 1) -> None:
+    cd = get_cooldown_status()
+    if cd["cooldown_active"]:
+        mins = max(1, (cd["cooldown_remaining_seconds"] + 59) // 60)
+        raise ProviderCooldownError(
+            f"CricketData.org temporarily paused ({cd['cooldown_reason'] or 'blocked'}). "
+            f"Upstream requests are paused for ~{mins} min to avoid extending the block."
+        )
     if _is_quota_breaker_active():
         raise QuotaExceededError(
             "Daily CricketData.org API quota reached (100 hits/day). "
@@ -862,6 +1016,13 @@ async def _get_json_with_retry(
                     record_quota_usage_from_payload(payload)
                 if isinstance(payload, dict) and payload.get("status") == "failure":
                     reason = str(payload.get("reason") or "Provider returned failure status.")
+                    cooldown_s = _parse_cooldown_seconds(reason)
+                    if cooldown_s is not None:
+                        _mark_provider_cooldown(reason, cooldown_s)
+                        raise ProviderCooldownError(
+                            f"CricketData.org temporarily blocked requests ({reason}). "
+                            "Upstream requests are paused until the cooldown expires."
+                        )
                     if _is_quota_exceeded_message(reason):
                         low_reason = reason.lower()
                         is_daily = "hits today" in low_reason or "hits limit" in low_reason
@@ -875,7 +1036,7 @@ async def _get_json_with_retry(
                         )
                     raise RuntimeError(f"External API error: {reason}")
                 return payload
-        except (QuotaExceededError, RuntimeError):
+        except (QuotaExceededError, ProviderCooldownError, RuntimeError):
             raise
         except Exception as exc:
             last_exc = exc
@@ -890,16 +1051,22 @@ def get_provider_status() -> dict[str, Any]:
 
     sync_meta = fixture_sync_manager.get_sync_status()
     backend = cricket_cache.backend_name
+    quota = get_quota_status()
+    cooldown = get_cooldown_status()
+    provider_avail, provider_block_reason = is_provider_available()
     return {
         "provider": settings.cricket_api_provider,
         "cricket_api_configured": _is_key_configured(settings.cricket_api_key),
         "news_api_configured": _is_key_configured(settings.news_api_key),
+        "provider_available": provider_avail,
+        "provider_block_reason": provider_block_reason,
         "cache_backend": backend,
         "cache_fallback_reason": None if backend == "redis" else _last_redis_error,
         "cache_ttl_seconds": max(settings.cricket_cache_ttl_seconds, MATCH_LIST_MIN_TTL_SECONDS),
         "upcoming_cache_ttl_seconds": UPCOMING_MATCHES_CACHE_TTL_SECONDS,
         "timezone": "Asia/Kolkata",
-        "quota": get_quota_status(),
+        "quota": quota,
+        "cooldown": cooldown,
         "sync": sync_meta,
         "supported_categories": ["all", "live", "today", "upcoming", "completed"],
         "supported_scopes": ["all", "international", "domestic", "franchise", "unknown"],
@@ -1177,13 +1344,29 @@ async def fetch_external_matches(
     cached_current = current_matches is not None
     stale = False
     quota_exceeded = False
+    cooldown_active = False
     notice_message: str | None = None
 
     if current_matches is None:
-        # Check whether the quota breaker is already tripped or daily reserve is exhausted
-        # before even attempting an upstream call from a dashboard request.
+        # Check BOTH provider cooldown and daily quota before attempting any upstream call.
+        cooldown_state = get_cooldown_status()
         quota_state = get_quota_status()
-        if quota_state.get("quota_exceeded"):
+        if cooldown_state.get("cooldown_active"):
+            current_matches = cricket_cache.get_stale(cache_key) or []
+            cached_current = len(current_matches) > 0
+            stale = True
+            cooldown_active = True
+            mins = max(1, (cooldown_state["cooldown_remaining_seconds"] + 59) // 60)
+            notice_message = (
+                f"CricketData.org temporarily paused ({cooldown_state['cooldown_reason'] or 'blocked'}). "
+                f"Upstream requests are paused for ~{mins} min. "
+                + (
+                    "Showing last cached matches."
+                    if (current_matches or synced_fixtures)
+                    else "Cached match data will appear automatically once cooldown expires."
+                )
+            )
+        elif quota_state.get("quota_exceeded"):
             current_matches = cricket_cache.get_stale(cache_key) or []
             cached_current = len(current_matches) > 0
             stale = True
@@ -1205,6 +1388,16 @@ async def fetch_external_matches(
                     lambda: _fetch_all_current_matches(base, settings.cricket_api_key),
                 )
                 cricket_cache.set(cache_key, current_matches, ttl)
+            except ProviderCooldownError as exc:
+                current_matches = cricket_cache.get_stale(cache_key) or []
+                cached_current = len(current_matches) > 0
+                stale = True
+                cooldown_active = True
+                notice_message = f"{exc} " + (
+                    "Showing last cached matches."
+                    if (current_matches or synced_fixtures)
+                    else "Cached match data will appear automatically once cooldown expires."
+                )
             except QuotaExceededError as exc:
                 current_matches = cricket_cache.get_stale(cache_key) or []
                 cached_current = len(current_matches) > 0
@@ -1231,7 +1424,7 @@ async def fetch_external_matches(
     if upcoming_matches is None:
         upcoming_matches = cricket_cache.get_stale(upcoming_cache_key) or []
         cached_upcoming = len(upcoming_matches) > 0
-        if not synced_fixtures and not upcoming_matches and not quota_exceeded:
+        if not synced_fixtures and not upcoming_matches and not quota_exceeded and not cooldown_active:
             # Cold-start fallback only when NO background-synced fixtures exist yet.
             try:
                 _check_quota_breaker()
@@ -1241,6 +1434,13 @@ async def fetch_external_matches(
                 )
                 cricket_cache.set(upcoming_cache_key, upcoming_matches, UPCOMING_MATCHES_CACHE_TTL_SECONDS)
                 cached_upcoming = True
+            except ProviderCooldownError as exc:
+                upcoming_matches = cricket_cache.get_stale(upcoming_cache_key) or []
+                cached_upcoming = len(upcoming_matches) > 0
+                stale = True
+                cooldown_active = True
+                if not notice_message:
+                    notice_message = f"{exc} Showing cached match data."
             except QuotaExceededError as exc:
                 upcoming_matches = cricket_cache.get_stale(upcoming_cache_key) or []
                 cached_upcoming = len(upcoming_matches) > 0
@@ -1290,6 +1490,8 @@ async def fetch_external_matches(
         "cached": cached_current and (cached_upcoming or bool(synced_fixtures)),
         "stale": stale,
         "quota_exceeded": quota_exceeded,
+        "cooldown_active": cooldown_active,
+        "provider_available": not quota_exceeded and not cooldown_active,
         "upcoming_available": upcoming_available,
         "timezone": "Asia/Kolkata",
         "sync": sync_meta,

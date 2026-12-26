@@ -7,6 +7,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Query, status
 
 from app.services.cricket_provider import (
+    ProviderCooldownError,
     QuotaExceededError,
     fetch_cricket_news,
     fetch_external_match_detail,
@@ -22,6 +23,11 @@ def _raise_upstream_error(exc: RuntimeError) -> None:
     if isinstance(exc, QuotaExceededError):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
+    if isinstance(exc, ProviderCooldownError):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
     raise HTTPException(

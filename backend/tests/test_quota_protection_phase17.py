@@ -283,3 +283,181 @@ def test_scorecard_blocks_upstream_when_remaining_budget_below_cost(monkeypatch)
     with pytest.raises(QuotaExceededError):
         asyncio.run(fetch_external_match_detail("match-95"))
     assert mock_fetch.await_count == 0
+
+
+def test_provider_15min_cooldown_blocks_calls_preserves_cache_and_resumes_after_expiry(monkeypatch) -> None:
+    """CricAPI 'Blocked for 15 minutes' trips temporary cooldown separately from daily quota."""
+    import httpx
+    from unittest.mock import MagicMock
+    from app.services import cricket_provider as cp
+
+    # Seed a cached fixture that must remain served during cooldown.
+    fixture_sync_manager._fixtures["cached-cd-1"] = {
+        "id": "cached-cd-1",
+        "name": "India vs New Zealand, 1st ODI",
+        "series": "New Zealand tour of India 2027",
+        "format": "odi",
+        "scope": "international",
+        "status": "upcoming",
+        "date": "2099-02-01",
+        "date_gmt": "2099-02-01T08:00:00",
+        "teams": ["India", "New Zealand"],
+        "scores": [],
+        "is_demo": False,
+    }
+
+    call_count = 0
+
+    class FakeResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"status": "failure", "reason": "Blocked for 15 minutes"}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, *args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    # First call hits provider and receives 'Blocked for 15 minutes' -> trips cooldown!
+    client = TestClient(main_module.app)
+    r1 = client.get("/api/cricket/matches?category=upcoming")
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["cooldown_active"] is True
+    assert b1["quota_exceeded"] is False
+    assert b1["provider_available"] is False
+    assert b1["total"] == 1
+    assert b1["matches"][0]["id"] == "cached-cd-1"
+    assert call_count == 1
+
+    # Status endpoint distinguishes cooldown from daily quota.
+    st = client.get("/api/cricket/status").json()
+    assert st["provider_available"] is False
+    assert st["quota"]["quota_exceeded"] is False
+    assert st["cooldown"]["cooldown_active"] is True
+    assert 800 <= st["cooldown"]["cooldown_remaining_seconds"] <= 900
+    assert st["sync"]["sync_state"] == "cooldown"
+    assert st["cache_backend"] == "memory"
+    assert st["cache_fallback_reason"] == "redis_disabled"
+
+    # Second call while cooldown is active MUST NOT hit provider again!
+    r2 = client.get("/api/cricket/matches?category=upcoming")
+    assert r2.status_code == 200
+    assert r2.json()["cooldown_active"] is True
+    assert call_count == 1
+
+    # Background sync also refuses to call upstream during cooldown.
+    sync_blocked = asyncio.run(fixture_sync_manager.run_sync_cycle())
+    assert sync_blocked["ran"] is False
+    assert "cooldown" in sync_blocked["reason"].lower()
+    assert call_count == 1
+
+    # Expire the cooldown -> provider becomes available and sync auto-resumes!
+    cp._provider_cooldown["until_epoch"] = 0.0
+    assert cp.is_provider_available() == (True, None)
+
+    async def fake_ok(url, _params, **_kwargs):
+        return {"info": {"totalRows": 0, "hitsToday": 5, "hitsLimit": 100}, "data": []}
+
+    monkeypatch.setattr("app.services.cricket_provider._get_json_with_retry", fake_ok)
+    resumed = asyncio.run(fixture_sync_manager.run_sync_cycle())
+    assert resumed["ran"] is True
+    assert resumed["status"]["sync_paused_reason"] is None
+    assert resumed["status"]["sync_state"] == "active"
+    assert resumed["status"]["last_success_at"] is not None
+
+
+def test_stale_daily_quota_pause_reason_detected_and_cleared_on_resume(monkeypatch) -> None:
+    """When quota_exceeded is false and no cooldown is active, stale pause reason is surfaced honestly."""
+    fixture_sync_manager._meta["sync_paused_reason"] = (
+        "Daily CricketData.org API quota reached (100 hits/day)."
+    )
+    fixture_sync_manager._meta["last_error"] = "External API error: Blocked for 15 minutes"
+
+    st = fixture_sync_manager.get_sync_status()
+    assert st["provider_available"] is True
+    assert st["sync_state"] == "ready_to_resume"
+    assert st["stale_pause_reason"] is True
+    assert st["can_resume"] is True
+
+    async def fake_resume(url, _params, **_kwargs):
+        return {"info": {"totalRows": 0, "hitsToday": 12, "hitsLimit": 100}, "data": []}
+
+    monkeypatch.setattr("app.services.cricket_provider._get_json_with_retry", fake_resume)
+    out = asyncio.run(fixture_sync_manager.run_sync_cycle())
+    assert out["ran"] is True
+    assert out["status"]["sync_paused_reason"] is None
+    assert out["status"]["stale_pause_reason"] is False
+    assert out["status"]["sync_state"] == "active"
+    assert out["status"]["last_error"] is None
+    assert out["status"]["last_success_at"] is not None
+
+
+def test_concurrent_background_sync_and_dashboard_coalesce_current_matches(monkeypatch) -> None:
+    """Simultaneous background sync and dashboard requests share one /currentMatches upstream call."""
+    current_calls = 0
+
+    async def slow_fetch(url, _params, **_kwargs):
+        nonlocal current_calls
+        if url.endswith("/currentMatches"):
+            current_calls += 1
+            await asyncio.sleep(0.05)
+            return {
+                "info": {"totalRows": 1, "hitsToday": 20, "hitsLimit": 100},
+                "data": [
+                    {
+                        "id": "shared-live-1",
+                        "name": "India vs South Africa, 1st T20I",
+                        "matchType": "t20",
+                        "status": "Live",
+                        "matchStarted": True,
+                        "matchEnded": False,
+                        "teams": ["India", "South Africa"],
+                    }
+                ],
+            }
+        return {"info": {"totalRows": 0, "hitsToday": 21, "hitsLimit": 100}, "data": []}
+
+    monkeypatch.setattr("app.services.cricket_provider._get_json_with_retry", slow_fetch)
+    fixture_sync_manager._fixtures["seed-shared"] = {
+        "id": "seed-shared",
+        "name": "Seed Match",
+        "series": "Ranji Trophy 2027",
+        "format": "test",
+        "scope": "domestic",
+        "status": "upcoming",
+        "date": "2099-01-01",
+        "date_gmt": "2099-01-01T04:00:00",
+        "is_demo": False,
+    }
+
+    async def run():
+        return await asyncio.gather(
+            fixture_sync_manager.run_sync_cycle(),
+            fetch_external_matches(category="live"),
+            fetch_external_matches(category="live"),
+        )
+
+    sync_res, dash_1, dash_2 = asyncio.run(run())
+    assert current_calls == 1
+    assert sync_res["ran"] is True
+    assert dash_1["total"] == 1
+    assert dash_2["total"] == 1
+    assert dash_1["matches"][0]["id"] == "shared-live-1"
+    assert "shared-live-1" in fixture_sync_manager._fixtures

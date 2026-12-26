@@ -67,6 +67,7 @@ export default function Home() {
   const [extConfigured, setExtConfigured] = useState(false);
   const [extMessage, setExtMessage] = useState("");
   const [extQuotaExceeded, setExtQuotaExceeded] = useState(false);
+  const [extCooldownActive, setExtCooldownActive] = useState(false);
   const [extSyncMeta, setExtSyncMeta] = useState(null);
   const [extLoading, setExtLoading] = useState(true);
   const [extError, setExtError] = useState("");
@@ -103,6 +104,7 @@ export default function Home() {
       setExtConfigured(Boolean(data?.configured));
       setExtMessage(data?.message || "");
       setExtQuotaExceeded(Boolean(data?.quota_exceeded));
+      setExtCooldownActive(Boolean(data?.cooldown_active));
       setExtSyncMeta(data?.sync || null);
       setExtCounts(data?.counts || null);
       setExtMatches(Array.isArray(data?.matches) ? data.matches : []);
@@ -261,7 +263,7 @@ export default function Home() {
             </p>
           </div>
         )}
-        {!extLoading && !extError && extQuotaExceeded && extMessage && (
+        {!extLoading && !extError && (extQuotaExceeded || extCooldownActive) && extMessage && (
           <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
             {extMessage}
           </div>
@@ -287,7 +289,7 @@ export default function Home() {
             )}
           </div>
         )}
-        {!extLoading && !extError && extConfigured && !extQuotaExceeded && extMatches.length === 0 && (
+        {!extLoading && !extError && extConfigured && !extQuotaExceeded && !extCooldownActive && extMatches.length === 0 && (
           <EmptyState
             title={category === "upcoming" ? "No upcoming fixtures available" : "No matching fixtures"}
             message={
