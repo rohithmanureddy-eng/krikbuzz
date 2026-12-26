@@ -188,3 +188,49 @@ def test_background_sync_refreshes_current_matches_and_respects_quota(monkeypatc
     assert "currentMatches" in seen
     assert cricket_cache.get("cricapi:currentMatches") is not None
     assert "live-bg-1" in mgr._fixtures
+
+
+def test_adaptive_throttling_and_auto_resume_after_quota_reset(monkeypatch) -> None:
+    from app.services.cricket_provider import record_quota_usage_from_payload
+
+    settings = config.get_settings()
+    monkeypatch.setattr(settings, "cricket_sync_interval_seconds", 900)
+    monkeypatch.setattr(settings, "cricket_sync_batch_size", 4)
+    monkeypatch.setattr(settings, "cricket_daily_hit_reserve", 15)
+
+    mgr = FixtureSyncManager()
+
+    # Normal quota (70 remaining > reserve + 25)
+    record_quota_usage_from_payload({"info": {"hitsToday": 30, "hitsLimit": 100}})
+    assert mgr._effective_batch_size() == 4
+    assert mgr._next_sleep_seconds() == 900
+
+    # Low quota (30 remaining <= 40) -> throttle batch to 1 and double interval
+    record_quota_usage_from_payload({"info": {"hitsToday": 70, "hitsLimit": 100}})
+    assert mgr._effective_batch_size() == 1
+    assert mgr._next_sleep_seconds() == 1800
+
+    # Exhausted / reserve reached (15 remaining <= 15) -> pause sync & back off to 1 hour
+    record_quota_usage_from_payload({"info": {"hitsToday": 85, "hitsLimit": 100}})
+    assert mgr._effective_batch_size() == 0
+    assert mgr._next_sleep_seconds() == 3600
+    paused = asyncio.run(mgr.run_sync_cycle())
+    assert paused["ran"] is False
+    assert mgr._meta["sync_paused_reason"] is not None
+
+    # Simulate quota reset on new day -> sync clears pause reason and auto-resumes!
+    reset_quota_state()
+    record_quota_usage_from_payload({"info": {"hitsToday": 2, "hitsLimit": 100}})
+
+    async def fake_resume(url, _params, **_kwargs):
+        if url.endswith("/currentMatches"):
+            return {"info": {"totalRows": 0, "hitsToday": 3, "hitsLimit": 100}, "data": []}
+        return {"info": {"totalRows": 0, "hitsToday": 4, "hitsLimit": 100}, "data": []}
+
+    monkeypatch.setattr("app.services.cricket_provider._get_json_with_retry", fake_resume)
+    resumed = asyncio.run(mgr.run_sync_cycle())
+    assert resumed["ran"] is True
+    assert mgr._meta["sync_paused_reason"] is None
+    assert resumed["status"]["last_success_at"] is not None
+    assert resumed["status"]["next_sync_interval_seconds"] == 900
+    assert resumed["status"]["effective_batch_size"] == 4

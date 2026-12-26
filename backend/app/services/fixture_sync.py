@@ -282,11 +282,13 @@ class FixtureSyncManager:
             "coverage_complete": coverage_complete,
             "limitation_note": limitation_note,
             "batch_size": settings.cricket_sync_batch_size,
+            "effective_batch_size": self._effective_batch_size(),
+            "next_sync_interval_seconds": self._next_sleep_seconds(),
             "daily_hit_reserve": settings.cricket_daily_hit_reserve,
             "series_info_ttl_seconds": settings.cricket_series_info_ttl_seconds,
         }
 
-    # --- Quota check ---
+    # --- Quota check & adaptive throttling ---
     def _has_sync_budget(self) -> tuple[bool, str | None]:
         from app.services.cricket_provider import get_quota_status
 
@@ -302,6 +304,41 @@ class FixtureSyncManager:
                 f"({remaining} hits remaining).",
             )
         return True, None
+
+    def _effective_batch_size(self) -> int:
+        """Throttle series_info batch size automatically when remaining quota is low."""
+        from app.services.cricket_provider import get_quota_status
+
+        settings = get_settings()
+        base_batch = max(1, int(settings.cricket_sync_batch_size))
+        q = get_quota_status()
+        remaining = q.get("hits_remaining")
+        reserve = int(q.get("sync_reserve_hits", settings.cricket_daily_hit_reserve))
+        if not isinstance(remaining, int):
+            return base_batch
+        if remaining <= reserve:
+            return 0
+        if remaining <= reserve + 25:
+            return 1
+        return base_batch
+
+    def _next_sleep_seconds(self) -> int:
+        """Slow down background sync when quota is low; wait up to 1h when paused."""
+        from app.services.cricket_provider import get_quota_status
+
+        settings = get_settings()
+        base_interval = max(60, int(settings.cricket_sync_interval_seconds))
+        q = get_quota_status()
+        if q.get("quota_exceeded"):
+            return min(3600, max(base_interval, 1800))
+        remaining = q.get("hits_remaining")
+        reserve = int(q.get("sync_reserve_hits", settings.cricket_daily_hit_reserve))
+        if isinstance(remaining, int):
+            if remaining <= reserve:
+                return min(3600, max(base_interval * 4, 1800))
+            if remaining <= reserve + 25:
+                return base_interval * 2
+        return base_interval
 
     # --- Prioritization ---
     def _select_series_batch(self, batch_size: int, ttl_seconds: int, today_ist: str) -> list[dict[str, Any]]:
@@ -360,6 +397,9 @@ class FixtureSyncManager:
                     self._meta["sync_paused_reason"] = pause_reason
                     self._save_state()
                     return {"ran": False, "reason": pause_reason, "status": self.get_sync_status()}
+
+                # Quota is available again — clear any previous pause reason so sync auto-resumes cleanly.
+                self._meta["sync_paused_reason"] = None
 
                 base = settings.cricket_api_base_url.rstrip("/")
                 api_key = settings.cricket_api_key
@@ -469,11 +509,16 @@ class FixtureSyncManager:
                         except RuntimeError as exc:
                             self._meta["last_error"] = str(exc)
 
-                # Step 2: Rolling prioritized /series_info batch (no fixed top-3 cap!)
-                batch = self._select_series_batch(
-                    settings.cricket_sync_batch_size,
-                    settings.cricket_series_info_ttl_seconds,
-                    today_ist,
+                # Step 2: Rolling prioritized /series_info batch (throttled when quota is low)
+                effective_batch = self._effective_batch_size()
+                batch = (
+                    self._select_series_batch(
+                        effective_batch,
+                        settings.cricket_series_info_ttl_seconds,
+                        today_ist,
+                    )
+                    if effective_batch > 0
+                    else []
                 )
                 for series_entry in batch:
                     ok, pause_reason = self._has_sync_budget()
@@ -538,8 +583,6 @@ class FixtureSyncManager:
 
     # --- Background scheduler ---
     async def _loop(self) -> None:
-        settings = get_settings()
-        interval = max(60, int(settings.cricket_sync_interval_seconds))
         # Delay slightly after startup so health checks settle immediately.
         await asyncio.sleep(5)
         while not self._stopping:
@@ -550,7 +593,8 @@ class FixtureSyncManager:
             except Exception as exc:
                 logger.warning("Background fixture sync error: %s", type(exc).__name__)
             try:
-                await asyncio.sleep(interval)
+                sleep_s = self._next_sleep_seconds()
+                await asyncio.sleep(sleep_s)
             except asyncio.CancelledError:
                 break
 
