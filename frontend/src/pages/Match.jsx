@@ -32,6 +32,8 @@ function mergeBallsOrdered(existing, incoming) {
   return Array.from(map.values()).sort((a, b) => b.seq - a.seq);
 }
 
+const RECENT_BALLS = 300;
+
 export default function Match() {
   const { id = "demo" } = useParams();
   const { isAdmin } = useAuth();
@@ -67,10 +69,12 @@ export default function Match() {
     setError("");
     setStreamError("");
     try {
-      const [board, ballData, commData] = await Promise.all([
-        fetchMatchScoreboard(id),
-        fetchMatchBalls(id, 0),
-        fetchMatchCommentary(id, 0).catch(() => ({ commentary: [] })),
+      const board = await fetchMatchScoreboard(id);
+      // Load recent deliveries only; a long-running match has unbounded history.
+      const since = Math.max(0, (Number(board?.latest_seq) || 0) - RECENT_BALLS);
+      const [ballData, commData] = await Promise.all([
+        fetchMatchBalls(id, since),
+        fetchMatchCommentary(id, since).catch(() => ({ commentary: [] })),
       ]);
       const initialBalls = Array.isArray(ballData?.balls) ? ballData.balls : [];
       const commBySeq = new Map(
