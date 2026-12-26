@@ -2,10 +2,11 @@
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.config import get_settings
 from app.database import SessionLocal, engine
@@ -125,3 +126,28 @@ def readiness_check() -> JSONResponse:
         status_code=status.HTTP_200_OK if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE,
         content=payload.model_dump(),
     )
+
+
+# Serve the built React app when present (production image). API and WebSocket
+# routes match first; this only handles requests no route claimed.
+STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
+
+if STATIC_DIR.is_dir():
+    api_not_found = app.router.default
+
+    async def serve_frontend(scope, receive, send) -> None:
+        path = scope["path"]
+        if (
+            scope["type"] != "http"
+            or scope["method"] not in ("GET", "HEAD")
+            or path == "/api"
+            or path.startswith("/api/")
+        ):
+            await api_not_found(scope, receive, send)
+            return
+        file = (STATIC_DIR / path.lstrip("/")).resolve()
+        if not (file.is_relative_to(STATIC_DIR) and file.is_file()):
+            file = STATIC_DIR / "index.html"
+        await FileResponse(file)(scope, receive, send)
+
+    app.router.default = serve_frontend
