@@ -461,3 +461,49 @@ def test_concurrent_background_sync_and_dashboard_coalesce_current_matches(monke
     assert dash_2["total"] == 1
     assert dash_1["matches"][0]["id"] == "shared-live-1"
     assert "shared-live-1" in fixture_sync_manager._fixtures
+
+
+def test_last_success_at_recorded_even_when_cycle_pauses_at_daily_reserve(monkeypatch) -> None:
+    """If a cycle successfully syncs fixtures and then hits the 15-hit reserve, last_success_at must be set."""
+    from app.services.cricket_provider import record_quota_usage_from_payload
+
+    settings = config.get_settings()
+    monkeypatch.setattr(settings, "cricket_daily_hit_reserve", 15)
+    record_quota_usage_from_payload({"info": {"hitsToday": 84, "hitsLimit": 100}})
+
+    async def fake_reserve_hit(url, _params, **_kwargs):
+        if url.endswith("/currentMatches"):
+            # Uses 1 hit -> drops remaining from 16 to 15 (exactly hitting the reserve).
+            payload = {
+                "info": {"totalRows": 1, "hitsToday": 85, "hitsLimit": 100},
+                "data": [
+                    {
+                        "id": "reserve-live-1",
+                        "name": "Australia vs England, 2nd Test",
+                        "matchType": "test",
+                        "status": "Live",
+                        "matchStarted": True,
+                        "matchEnded": False,
+                        "teams": ["Australia", "England"],
+                    }
+                ],
+            }
+            record_quota_usage_from_payload(payload)
+            return payload
+        raise AssertionError(f"Should not call {url} once 15-hit reserve is reached")
+
+    monkeypatch.setattr("app.services.cricket_provider._get_json_with_retry", fake_reserve_hit)
+    mgr = FixtureSyncManager()
+    out = asyncio.run(mgr.run_sync_cycle())
+
+    assert out["ran"] is True
+    assert out["status"]["last_success_at"] is not None
+    assert out["status"]["fixtures_total"] == 1
+    assert "reserve" in (out["status"]["sync_paused_reason"] or "").lower()
+    assert out["status"]["sync_state"] == "reserve_paused"
+
+    # Existing synced fixture must remain served without calling upstream while paused.
+    fixture_sync_manager._fixtures.update(mgr._fixtures)
+    res = asyncio.run(fetch_external_matches(category="live"))
+    assert res["total"] == 1
+    assert res["matches"][0]["id"] == "reserve-live-1"

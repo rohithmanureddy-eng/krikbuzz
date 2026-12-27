@@ -471,6 +471,7 @@ class FixtureSyncManager:
                 hits_used_cycle = 0
                 synced_series_ids: list[str] = []
                 updated_fixtures = 0
+                succeeded_this_cycle = False
 
                 # Step 0: Refresh /currentMatches inside the single background sync loop
                 # so dashboard visitors always hit Redis instead of burning upstream quota.
@@ -492,11 +493,14 @@ class FixtureSyncManager:
                             live_ttl = max(settings.cricket_cache_ttl_seconds, MATCH_LIST_MIN_TTL_SECONDS)
                             cricket_cache.set("cricapi:currentMatches", live_list, live_ttl)
                             hits_used_cycle += 1
+                            succeeded_this_cycle = True
                             for m in live_list:
                                 mid = m.get("id")
                                 if mid:
                                     self._fixtures[mid] = m
                         except (QuotaExceededError, ProviderCooldownError) as exc:
+                            if succeeded_this_cycle:
+                                self._meta["last_success_at"] = _now_iso()
                             self._meta["sync_paused_reason"] = str(exc)
                             self._save_state()
                             return {"ran": True, "hits_used": hits_used_cycle, "paused": str(exc), "status": self.get_sync_status()}
@@ -569,12 +573,17 @@ class FixtureSyncManager:
                             ):
                                 self._catalog_offset = 0
                             self._catalog_updated_at = _now_iso()
+                            succeeded_this_cycle = True
                         except (QuotaExceededError, ProviderCooldownError) as exc:
+                            if succeeded_this_cycle:
+                                self._meta["last_success_at"] = _now_iso()
                             self._meta["sync_paused_reason"] = str(exc)
                             self._save_state()
                             return {"ran": True, "hits_used": hits_used_cycle, "paused": str(exc), "status": self.get_sync_status()}
                         except RuntimeError as exc:
                             self._meta["last_error"] = str(exc)
+                    else:
+                        self._meta["sync_paused_reason"] = pause_reason
 
                 # Step 2: Rolling prioritized /series_info batch (throttled when quota is low)
                 effective_batch = self._effective_batch_size()
@@ -631,8 +640,9 @@ class FixtureSyncManager:
                     self._catalog[sid]["last_synced_at"] = _now_iso()
                     self._catalog[sid]["scope"] = _classify_scope(resolved_name, resolved_name)
                     synced_series_ids.append(sid)
+                    succeeded_this_cycle = True
 
-                if hits_used_cycle > 0 and not self._meta.get("sync_paused_reason"):
+                if succeeded_this_cycle:
                     self._meta["last_success_at"] = _now_iso()
                 elif not self._meta.get("sync_paused_reason"):
                     self._meta["sync_paused_reason"] = None
